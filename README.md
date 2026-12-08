@@ -65,7 +65,7 @@ That's it. Two commands and your dotfiles are linked.
 | `dots status`       | Show link state grouped by status                  |
 | `dots list`         | List modules or backups with filters               |
 | `dots edit`         | Open module folder or config file in $EDITOR       |
-| `dots adopt <path>` | Import an existing config into the repo            |
+| `dots adopt <paths...>` | Import files or whole config trees into the repo (`-m`, `--as`, `--to`/`--into`, `--exclude`, `--ignore`, `-y`, `--dry-run`) |
 | `dots install`      | Install dependencies from config files             |
 | `dots doctor`       | Deep health check for your dotfiles setup          |
 | `dots backup`       | Git commit and optional push                       |
@@ -97,7 +97,13 @@ dots status --type editor
 dots doctor
 
 # Import an existing config
-dots adopt ~/.zshrc
+dots adopt -m Zsh ~/.zshrc
+
+# Adopt a whole app config tree non-interactively
+dots adopt -m App -y ~/.config/app --exclude cache --ignore '/App/cache/'
+
+# Preview without touching anything
+dots adopt -m App --dry-run ~/.config/app
 
 # Install all dependencies
 dots install

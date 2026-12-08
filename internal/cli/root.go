@@ -101,19 +101,19 @@ func loadConfig() (*config.DotsConfig, error) {
 				// Non-fatal: repo still works without init.lua
 				fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
 			} else if initCfg != nil {
-			internalCfg := &config.RootConfig{
-				Name:         initCfg.Name,
-				ModulePaths:  initCfg.ModulePaths,
-				Plugins:      initCfg.Plugins,
-				Files:        toConfigFileOps(initCfg.Files),
-				Dependencies: toConfigDepOps(initCfg.Dependencies),
-			}
-			if initCfg.Output != nil {
-				internalCfg.Output = &config.OutputConfig{
-					Status: initCfg.Output.Status,
-					Plan:   initCfg.Output.Plan,
+				internalCfg := &config.RootConfig{
+					Name:         initCfg.Name,
+					ModulePaths:  initCfg.ModulePaths,
+					Plugins:      initCfg.Plugins,
+					Files:        toConfigFileOps(initCfg.Files),
+					Dependencies: toConfigDepOps(initCfg.Dependencies),
 				}
-			}
+				if initCfg.Output != nil {
+					internalCfg.Output = &config.OutputConfig{
+						Status: initCfg.Output.Status,
+						Plan:   initCfg.Output.Plan,
+					}
+				}
 				cfg.SetInitConfig(internalCfg)
 
 				// Discover Lua/YAML modules
@@ -215,6 +215,12 @@ func stringSliceFlag(cmd *cobra.Command, name string) []string {
 	return val
 }
 
+// stringArrayFlag returns a repeatable string array from a cobra flag.
+func stringArrayFlag(cmd *cobra.Command, name string) []string {
+	val, _ := cmd.Flags().GetStringArray(name)
+	return val
+}
+
 // stringFlag returns a string value from a cobra flag.
 func stringFlag(cmd *cobra.Command, name string) string {
 	val, _ := cmd.Flags().GetString(name)
@@ -302,15 +308,36 @@ func init() {
 
 // adoptCmd represents the `dots adopt` command.
 var adoptCmd = &cobra.Command{
-	Use:   "adopt [path]",
-	Short: "Import a config file into the dotfiles repo",
-	Long:  "Import a config file into the dotfiles repo and register it in path.yaml.",
-	Args:  cobra.ExactArgs(1),
+	Use:   "adopt [paths...]",
+	Short: "Import files or directories into the dotfiles repo",
+	Long: `Import one or more files or directory trees into the dotfiles repo and
+register them in the module's dots.lua.
+
+Directories are expanded into file() and dir() entries. A directory that holds
+runtime-generated files is linked entry by entry with dir():into(); a
+self-contained directory (or one whose JS/TS files import siblings) is linked
+whole with dir():to(). Use --to/--into to override the choice.
+
+Examples:
+  dots adopt -m App ~/.config/app
+  dots adopt -m App --as custom.conf ~/.config/app/custom.conf
+  dots adopt -m App --exclude 'cache' --ignore '/App/cache/' ~/.config/app
+  dots adopt -m App --yes --dry-run ~/.config/app`,
+	Args: cobra.MinimumNArgs(1),
 }
 
 func init() {
-	adoptCmd.Flags().StringP("name", "n", "", "Module name (e.g. Zsh)")
+	adoptCmd.Flags().StringP("module", "m", "", "Module name to adopt into (created if missing)")
+	adoptCmd.Flags().String("as", "", "Repo-relative path inside the module (single path only)")
+	adoptCmd.Flags().Bool("to", false, "Link directories whole with dir():to()")
+	adoptCmd.Flags().Bool("into", false, "Link directory children with dir():into()")
+	adoptCmd.Flags().StringArrayP("exclude", "e", nil, "Glob pattern to exclude (repeatable)")
+	adoptCmd.Flags().StringArray("ignore", nil, "Pattern to append to the repo .gitignore (repeatable)")
+	adoptCmd.Flags().BoolP("yes", "y", false, "Non-interactive: never prompt")
 	adoptCmd.Flags().Bool("dry-run", false, "Show what would be done without executing")
+	// Legacy alias kept for backward compatibility.
+	adoptCmd.Flags().StringP("name", "n", "", "Deprecated: use --module")
+	_ = adoptCmd.Flags().MarkHidden("name")
 }
 
 // editCmd represents the `dots edit` command.

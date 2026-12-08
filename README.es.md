@@ -53,7 +53,7 @@ Eso es todo. Dos comandos y tus dotfiles están enlazados.
 | `dots status`       | Muestra el estado de enlace agrupado               |
 | `dots list`         | Lista módulos o backups con filtros                 |
 | `dots edit`         | Abre la carpeta del módulo o archivo de configuración en $EDITOR |
-| `dots adopt <path>` | Importa una configuración existente al repo         |
+| `dots adopt <rutas...>` | Importa archivos o árboles de configuración al repo (`-m`, `--as`, `--to`/`--into`, `--exclude`, `--ignore`, `-y`, `--dry-run`) |
 | `dots install`      | Instala dependencias desde los archivos de configuración |
 | `dots doctor`       | Diagnóstico profundo de tu configuración de dotfiles |
 | `dots backup`       | Git commit y push opcional                          |
@@ -85,7 +85,13 @@ dots status --type editor
 dots doctor
 
 # Importar una configuración existente
-dots adopt ~/.zshrc
+dots adopt -m Zsh ~/.zshrc
+
+# Adoptar un árbol de configuración completo sin prompts
+dots adopt -m App -y ~/.config/app --exclude cache --ignore '/App/cache/'
+
+# Previsualizar sin tocar nada
+dots adopt -m App --dry-run ~/.config/app
 
 # Instalar todas las dependencias
 dots install

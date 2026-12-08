@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	luacfg "github.com/Wilberucx/dots/internal/lua"
 )
 
 // ─── findMatchingBrace ──────────────────────────────────────────────────────.
@@ -481,4 +483,261 @@ func TestAppendLuaFileEntry_OutputValidLua(t *testing.T) {
 		"result should contain dependencies section")
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(content), "}"),
 		"result should end with closing brace")
+}
+
+// ─── Strategy detection ─────────────────────────────────────────────────────
+
+func TestDetectDirStrategy(t *testing.T) {
+	tests := []struct {
+		name      string
+		files     map[string]string
+		gitignore []string
+		want      string
+	}{
+		{
+			name:  "self-contained directory uses to",
+			files: map[string]string{"a.txt": "a", "b.txt": "b"},
+			want:  strategyTo,
+		},
+		{
+			name:      "runtime files present uses into",
+			files:     map[string]string{"main.js": "x", "gpui-kit.d.ts": "types"},
+			gitignore: []string{"mod/gpui-kit.d.ts"},
+			want:      strategyInto,
+		},
+		{
+			name:  "backup files count as runtime",
+			files: map[string]string{"main.js": "x", "main.js.orig": "old"},
+			want:  strategyInto,
+		},
+		{
+			name:      "sibling import overrides into",
+			files:     map[string]string{"main.js": `import Agents from "./agents.js";`, "agents.js": "export default 1;", "gpui-kit.d.ts": "t"},
+			gitignore: []string{"mod/gpui-kit.d.ts"},
+			want:      strategyTo,
+		},
+		{
+			name:      "non-relative import does not force to",
+			files:     map[string]string{"main.js": `import { x } from "gpui-kit";`, "gpui-kit.d.ts": "t"},
+			gitignore: []string{"mod/gpui-kit.d.ts"},
+			want:      strategyInto,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range tt.files {
+				p := filepath.Join(dir, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+				require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+			}
+			scan := &adoptScan{module: "mod", gitignore: tt.gitignore}
+			got, reason := detectDirStrategy(scan, dir, "")
+			assert.Equal(t, tt.want, got, "reason: %s", reason)
+			assert.NotEmpty(t, reason)
+		})
+	}
+}
+
+func TestAdoptEntryLuaExpr(t *testing.T) {
+	tests := []struct {
+		entry adoptEntry
+		dest  string
+		want  string
+	}{
+		{adoptEntry{Kind: adoptKindFile, RepoRel: "a.json"}, "~/.config/app/a.json", `file("a.json", "~/.config/app/a.json")`},
+		{adoptEntry{Kind: adoptKindDir, RepoRel: "mods/x", Strategy: strategyInto}, "~/.config/app/mods/x", `dir("mods/x"):into("~/.config/app/mods/x")`},
+		{adoptEntry{Kind: adoptKindDir, RepoRel: "mods/y", Strategy: strategyTo}, "~/.config/app/mods/y", `dir("mods/y"):to("~/.config/app/mods/y")`},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, tt.entry.luaExpr(tt.dest))
+	}
+}
+
+// ─── Gitignore / exclusion matching ────────────────────────────────────────
+
+func TestMatchGitignore(t *testing.T) {
+	tests := []struct {
+		pattern string
+		path    string
+		want    bool
+	}{
+		{"/herdr-app/mods/*/gpui-kit.d.ts", "herdr-app/mods/leader/gpui-kit.d.ts", true},
+		{"/herdr-app/mods/*/gpui-kit.d.ts", "herdr-app/mods/leader/main.js", false},
+		{"*.orig", "herdr-app/mods/leader/main.js.orig", true},
+		{"*.orig", "herdr-app/mods/leader/main.js", false},
+		{"mods/*/jsconfig.json", "app/mods/x/jsconfig.json", false},
+		{"/mods/*/jsconfig.json", "mods/x/jsconfig.json", true},
+		{"**/cache", "app/deep/cache", true},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, matchGitignore(tt.pattern, tt.path),
+			"pattern %q path %q", tt.pattern, tt.path)
+	}
+}
+
+func TestAdoptScanExcluded(t *testing.T) {
+	scan := &adoptScan{
+		module:    "app",
+		excludes:  []string{"mods/shipped", "data"},
+		gitignore: []string{"/app/generated.json"},
+	}
+	tests := []struct {
+		name string
+		repo string
+		rel  string
+		base string
+		want bool
+	}{
+		{"generated ignored", "app/generated.json", "generated.json", "generated.json", true},
+		{"excluded unit", "app/mods/shipped", "mods/shipped", "shipped", true},
+		{"excluded base anywhere", "app/deep/data", "deep/data", "data", true},
+		{"authored", "app/settings.json", "settings.json", "settings.json", false},
+		{"backup", "app/main.js.orig", "main.js.orig", "main.js.orig", true},
+		{"bak timestamped", "app/x.bak-123", "x.bak-123", "x.bak-123", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, scan.excluded(tt.repo, tt.rel, tt.base))
+		})
+	}
+}
+
+// ─── Tree expansion ────────────────────────────────────────────────────────
+
+func TestScanTreeClassifiesChildren(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"mods/leader/main.js":           "console.log(1)",
+		"mods/leader/mod.json":          "{}",
+		"mods/leader/gpui-kit.d.ts":     "types",
+		"mods/side-stack/main.js":       `import Agents from "./agents.js";`,
+		"mods/side-stack/agents.js":     "export default 1;",
+		"mods/side-stack/gpui-kit.d.ts": "types",
+		"layouts/one.json":              "{}",
+		"settings.json":                 "{}",
+		"installed.json":                "{}",
+	}
+	for name, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+		require.NoError(t, os.WriteFile(p, []byte(content), 0o644))
+	}
+
+	scan := &adoptScan{
+		module:   "app",
+		excludes: []string{"installed.json"},
+		gitignore: []string{
+			"/app/mods/*/gpui-kit.d.ts",
+			"/app/mods/*/jsconfig.json",
+		},
+	}
+	entries := scanTree(scan, root, "", root)
+	got := make(map[string]string)
+	for _, e := range entries {
+		got[e.RepoRel] = e.luaExpr("~/" + e.RepoRel)
+	}
+
+	assert.Equal(t, `dir("mods/leader"):into("~/mods/leader")`, got["mods/leader"])
+	assert.Equal(t, `dir("mods/side-stack"):to("~/mods/side-stack")`, got["mods/side-stack"])
+	assert.Equal(t, `file("layouts/one.json", "~/layouts/one.json")`, got["layouts/one.json"])
+	assert.Equal(t, `file("settings.json", "~/settings.json")`, got["settings.json"])
+	assert.NotContains(t, got, "installed.json", "excluded file must not be adopted")
+}
+
+// ─── Merge ─────────────────────────────────────────────────────────────────
+
+func TestMissingAdoptEntries(t *testing.T) {
+	dest := "~/.config/app/a.json"
+	abs := filepath.Join(os.Getenv("HOME"), ".config/app/a.json")
+	existing := []luacfg.FileOp{
+		{Type: luacfg.FileOpFile, Source: "a.json", Destination: dest},
+		{Type: luacfg.FileOpDirInto, Source: "mods/x", Destination: "~/.config/app/mods/x"},
+	}
+	wanted := []adoptEntry{
+		{Kind: adoptKindFile, RepoRel: "a.json", DestAbs: abs},
+		{Kind: adoptKindDir, RepoRel: "mods/x", Strategy: strategyInto, DestAbs: filepath.Join(os.Getenv("HOME"), ".config/app/mods/x")},
+		{Kind: adoptKindDir, RepoRel: "mods/x", Strategy: strategyTo, DestAbs: filepath.Join(os.Getenv("HOME"), ".config/app/mods/x")},
+		{Kind: adoptKindFile, RepoRel: "b.json", DestAbs: filepath.Join(os.Getenv("HOME"), ".config/app/b.json")},
+	}
+	missing := missingAdoptEntries(existing, wanted, os.Getenv("HOME"))
+	require.Len(t, missing, 2)
+	assert.Equal(t, strategyTo, missing[0].Strategy, "different strategy is not a duplicate")
+	assert.Equal(t, "b.json", missing[1].RepoRel)
+}
+
+func TestWriteAdoptConfigCreatesStyledFile(t *testing.T) {
+	dir := t.TempDir()
+	luaPath := filepath.Join(dir, "dots.lua")
+	home := os.Getenv("HOME")
+	entries := []adoptEntry{
+		{Kind: adoptKindFile, RepoRel: "settings.json", DestAbs: filepath.Join(home, ".config/app/settings.json")},
+		{Kind: adoptKindDir, RepoRel: "mods/x", Strategy: strategyInto, DestAbs: filepath.Join(home, ".config/app/mods/x")},
+	}
+	require.NoError(t, writeAdoptConfig(luaPath, entries, home))
+	data, err := os.ReadFile(luaPath)
+	require.NoError(t, err)
+	content := string(data)
+	assert.Contains(t, content, "return {")
+	assert.Contains(t, content, `type = "minimal"`)
+	assert.Contains(t, content, `files = {`)
+	assert.Contains(t, content, `file("settings.json", "~/.config/app/settings.json"),`)
+	assert.Contains(t, content, `dir("mods/x"):into("~/.config/app/mods/x"),`)
+}
+
+func TestWriteAdoptConfigMergesWithoutClobber(t *testing.T) {
+	dir := t.TempDir()
+	luaPath := writeLuaFile(t, dir, `return {
+  type = "minimal",
+  files = {
+    file("existing", "~/.existing"),
+  },
+}
+`)
+	home := os.Getenv("HOME")
+	entries := []adoptEntry{
+		{Kind: adoptKindFile, RepoRel: "new", DestAbs: filepath.Join(home, ".new")},
+	}
+	require.NoError(t, writeAdoptConfig(luaPath, entries, home))
+	data, err := os.ReadFile(luaPath)
+	require.NoError(t, err)
+	content := string(data)
+	assert.Contains(t, content, `file("existing", "~/.existing"),`)
+	assert.Contains(t, content, `file("new", "~/.new"),`)
+	assert.Contains(t, content, `type = "minimal"`, "unrelated content must survive")
+}
+
+func TestScanTreeTreatsSymlinkedDirAsDir(t *testing.T) {
+	root := t.TempDir()
+	target := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(target, "main.js"), []byte(`import A from "./agents.js";`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "agents.js"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "gpui-kit.d.ts"), []byte("t"), 0o644))
+	require.NoError(t, os.Symlink(target, filepath.Join(root, "unit")))
+
+	scan := &adoptScan{module: "app", gitignore: []string{"/app/unit/gpui-kit.d.ts"}}
+	entries := scanTree(scan, root, "", root)
+	require.Len(t, entries, 1)
+	assert.Equal(t, adoptKindDir, entries[0].Kind)
+	assert.Equal(t, strategyTo, entries[0].Strategy,
+		"symlinked dir must be inspected through the link and keep the sibling-import strategy")
+}
+
+func TestAdoptRoundTripIsIdempotent(t *testing.T) {
+	home := t.TempDir()
+	moduleDir := t.TempDir()
+	luaPath := filepath.Join(moduleDir, "dots.lua")
+
+	src := filepath.Join(home, ".config/app")
+	entries := []adoptEntry{
+		{Kind: adoptKindFile, RepoRel: "settings.json", SourceAbs: filepath.Join(src, "settings.json"), DestAbs: filepath.Join(src, "settings.json")},
+		{Kind: adoptKindDir, RepoRel: "mods/x", Strategy: strategyInto, SourceAbs: filepath.Join(src, "mods/x"), DestAbs: filepath.Join(src, "mods/x")},
+		{Kind: adoptKindDir, RepoRel: "mods/y", Strategy: strategyTo, SourceAbs: filepath.Join(src, "mods/y"), DestAbs: filepath.Join(src, "mods/y")},
+	}
+	require.NoError(t, writeAdoptConfig(luaPath, entries, home))
+	existing, err := loadAdoptExistingOps(luaPath)
+	require.NoError(t, err)
+	require.Len(t, existing, 3)
+	assert.Empty(t, missingAdoptEntries(existing, entries, home))
 }
