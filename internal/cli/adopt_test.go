@@ -741,3 +741,119 @@ func TestAdoptRoundTripIsIdempotent(t *testing.T) {
 	require.Len(t, existing, 3)
 	assert.Empty(t, missingAdoptEntries(existing, entries, home))
 }
+
+// ─── Safety ─────────────────────────────────────────────────────────────────
+
+func TestValidateAdoptSource(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "Dot.files")
+	inside := filepath.Join(repo, "app")
+	parent := base
+	sibling := filepath.Join(base, "other")
+
+	tests := []struct {
+		name string
+		src  string
+		want bool // true = must error
+	}{
+		{"repo root", repo, true},
+		{"inside repo", inside, true},
+		{"parent of repo", parent, true},
+		{"sibling", sibling, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateAdoptSource(repo, tt.src)
+			if tt.want {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateAdoptModuleDir(t *testing.T) {
+	t.Run("nonexistent is fine", func(t *testing.T) {
+		assert.NoError(t, validateAdoptModuleDir(filepath.Join(t.TempDir(), "missing")))
+	})
+	t.Run("empty dir is fine", func(t *testing.T) {
+		assert.NoError(t, validateAdoptModuleDir(t.TempDir()))
+	})
+	t.Run("non-module dir with content is refused", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("x"), 0o644))
+		assert.Error(t, validateAdoptModuleDir(dir))
+	})
+	t.Run("module dir with dots.lua is allowed earlier", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "dots.lua"), []byte("return {}"), 0o644))
+		// validateAdoptModuleDir is only called when dots.lua is absent; the
+		// contents are still reported by the generic check, which is fine.
+		assert.Error(t, validateAdoptModuleDir(dir))
+	})
+}
+
+func TestFindAdoptConflicts(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, "repo")
+	live := filepath.Join(home, ".config/app")
+	require.NoError(t, os.MkdirAll(live, 0o755))
+	require.NoError(t, os.MkdirAll(repo, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(live, "a"), []byte("live"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "mod"), 0o755))
+
+	// Different content in the repo -> conflict.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "mod/a"), []byte("repo"), 0o644))
+	entries := []adoptEntry{{Kind: adoptKindFile, SourceAbs: filepath.Join(live, "a"), RepoRel: "mod/a"}}
+	assert.Len(t, findAdoptConflicts(repo, entries), 1)
+
+	// An aligned symlink -> no conflict.
+	target := filepath.Join(repo, "mod/a")
+	require.NoError(t, os.Remove(filepath.Join(live, "a")))
+	require.NoError(t, os.WriteFile(target, []byte("repo"), 0o644))
+	require.NoError(t, os.Symlink(target, filepath.Join(live, "a")))
+	assert.Empty(t, findAdoptConflicts(repo, entries))
+
+	// Duplicate repo-relative entries -> conflict.
+	dupes := []adoptEntry{
+		{Kind: adoptKindFile, SourceAbs: filepath.Join(live, "a"), RepoRel: "mod/a"},
+		{Kind: adoptKindFile, SourceAbs: filepath.Join(live, "a"), RepoRel: "mod/a"},
+	}
+	assert.NotEmpty(t, findAdoptConflicts(repo, dupes))
+}
+
+func TestAdoptLock(t *testing.T) {
+	repo := t.TempDir()
+	release, err := acquireAdoptLock(repo)
+	require.NoError(t, err)
+
+	_, err = acquireAdoptLock(repo)
+	assert.Error(t, err, "second acquire must fail while the lock is held")
+
+	release()
+	release2, err := acquireAdoptLock(repo)
+	require.NoError(t, err)
+	release2()
+
+	_, statErr := os.Stat(filepath.Join(repo, ".dots-adopt.lock"))
+	assert.True(t, os.IsNotExist(statErr), "release must remove the lock")
+}
+
+func TestLoadAdoptIgnorePatterns(t *testing.T) {
+	repo := t.TempDir()
+	module := filepath.Join(repo, "app")
+	require.NoError(t, os.MkdirAll(module, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("# c\n/a/generated.json\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".dotsignore"), []byte("shipped\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(module, ".dotsignore"), []byte("local\n"), 0o644))
+
+	patterns := loadAdoptIgnorePatterns(repo, module)
+	assert.Contains(t, patterns, "/a/generated.json")
+	assert.Contains(t, patterns, "shipped")
+	assert.Contains(t, patterns, "local")
+
+	scan := &adoptScan{module: "app", gitignore: patterns}
+	assert.True(t, scan.excluded("app/shipped", "shipped", "shipped"))
+	assert.True(t, scan.excluded("app/local", "local", "local"))
+}

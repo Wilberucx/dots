@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/spf13/cobra"
@@ -45,6 +46,7 @@ type adoptScan struct {
 	module    string
 	excludes  []string
 	gitignore []string
+	root      string // source tree root; symlinks must not escape it
 }
 
 // luaExpr renders the entry as a dots.lua expression.
@@ -102,6 +104,9 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 			moduleName = ui.RunPrompt("Module name:", moduleName)
 		}
 	}
+	// --ignore patterns shape both the .gitignore and this run's exclusions,
+	// which is what users expect when pointing at a noisy app tree.
+	excludes = append(excludes, ignorePatterns...)
 	moduleName = strings.TrimSpace(moduleName)
 	if moduleName == "" || moduleName == "." || moduleName == ".." ||
 		filepath.Base(moduleName) != moduleName || strings.ContainsAny(moduleName, `/\`) {
@@ -118,6 +123,9 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 		}
 		if _, err := os.Stat(abs); err != nil {
 			return fmt.Errorf("path does not exist: %s", abs)
+		}
+		if err := validateAdoptSource(cfg.RepoRoot, abs); err != nil {
+			return err
 		}
 		if !system.IsSafePath(abs) {
 			ui.PrintWarning(fmt.Sprintf("%s is outside HOME.", abs))
@@ -139,6 +147,9 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 		if _, yErr := os.Stat(yamlPath); yErr == nil {
 			return fmt.Errorf("module %q uses legacy path.yaml; run 'dots migrate -m %s' before adopting", moduleName, moduleName)
 		}
+		if err := validateAdoptModuleDir(moduleDir); err != nil {
+			return err
+		}
 	}
 
 	var existing []luacfg.FileOp
@@ -157,7 +168,7 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 	scan := &adoptScan{
 		module:    moduleName,
 		excludes:  excludes,
-		gitignore: loadGitignorePatterns(cfg.RepoRoot),
+		gitignore: loadAdoptIgnorePatterns(cfg.RepoRoot, moduleDir),
 	}
 
 	var entries []adoptEntry
@@ -171,6 +182,7 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		scan.root = src
 
 		if !fi.IsDir() {
 			entries = append(entries, adoptEntry{
@@ -230,13 +242,32 @@ func runAdopt(cmd *cobra.Command, args []string) error {
 		ui.PrintInfo("All entries already declared in dots.lua.")
 	}
 
+	// Preflight every entry before touching the filesystem, so a conflict
+	// aborts with nothing moved instead of relying on rollback.
+	conflicts := findAdoptConflicts(moduleDir, entries)
+	for _, c := range conflicts {
+		ui.PrintError(c)
+	}
+
 	if dryRun {
 		ui.PrintInfo("[DRY] No files were moved and no config was written.")
 		for _, e := range missing {
 			ui.PrintInfo(fmt.Sprintf("[DRY] Would add %s", e.luaExpr(writer.DestinationStr(e.DestAbs, cfg.HomeDir))))
 		}
+		if len(conflicts) > 0 {
+			ui.PrintWarning(fmt.Sprintf("[DRY] %d conflict(s) would abort the real run.", len(conflicts)))
+		}
 		return nil
 	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf("%d conflict(s) found; nothing was changed", len(conflicts))
+	}
+
+	release, err := acquireAdoptLock(cfg.RepoRoot)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	tx := &transaction.TransactionLog{}
 	defer func() {
@@ -432,6 +463,14 @@ func scanTree(scan *adoptScan, dir, relBase string, home string) []adoptEntry {
 			entries = append(entries, buildDirEntry(scan, abs, rel, strategy, reason))
 			continue
 		}
+		// Do not follow a container symlink that escapes the source tree.
+		if fi, err := os.Lstat(abs); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			resolved, evalErr := filepath.EvalSymlinks(abs)
+			if evalErr != nil || scan.root == "" || !hasPathPrefix(filepath.Clean(resolved), filepath.Clean(scan.root)) {
+				ui.PrintWarning(fmt.Sprintf("skipping symlink outside the source tree: %s", abs))
+				continue
+			}
+		}
 		entries = append(entries, scanTree(scan, abs, rel, home)...)
 	}
 	return entries
@@ -560,7 +599,7 @@ func hasGeneratedChildren(scan *adoptScan, dir, rel string) bool {
 
 // ─── Exclusions ─────────────────────────────────────────────────────────────
 
-var defaultExcludePatterns = []string{"*.orig", "*.bak", "*.bak-*"}
+var defaultExcludePatterns = []string{"*.orig", "*.bak", "*.bak-*", ".git"}
 
 // excluded matches a path against default, user and gitignore patterns.
 // repoPath is module-relative (e.g. "herdr-app/mods/x"), rel is relative to
@@ -576,7 +615,9 @@ func (s *adoptScan) excluded(repoPath, rel, base string) bool {
 		if pat == "" {
 			continue
 		}
-		if matchGlob(pat, rel) || matchGlob(pat, base) || matchGlob(pat, repoPath) {
+		trimmed := strings.Trim(pat, "/")
+		if matchGlob(pat, rel) || matchGlob(pat, base) || matchGlob(pat, repoPath) ||
+			matchGlob(trimmed, rel) || matchGlob(trimmed, base) || matchGlob(trimmed, repoPath) {
 			return true
 		}
 	}
@@ -588,9 +629,28 @@ func (s *adoptScan) excluded(repoPath, rel, base string) bool {
 	return false
 }
 
-// loadGitignorePatterns reads .gitignore at the repo root.
-func loadGitignorePatterns(repoRoot string) []string {
-	data, err := os.ReadFile(filepath.Join(repoRoot, ".gitignore"))
+// loadAdoptIgnorePatterns collects ignore files: the repo .gitignore, an
+// optional repo-level .dotsignore, and an optional module-level .dotsignore.
+// .dotsignore is the generic way to keep shipped/generated files out of
+// adoption without hardcoding any application's names.
+func loadAdoptIgnorePatterns(repoRoot, moduleDir string) []string {
+	var patterns []string
+	patterns = append(patterns, readIgnoreFile(filepath.Join(repoRoot, ".gitignore"))...)
+	patterns = append(patterns, readIgnoreFile(filepath.Join(repoRoot, ".dotsignore"))...)
+
+	// Module-level patterns are relative to the module directory.
+	moduleName := filepath.Base(moduleDir)
+	for _, p := range readIgnoreFile(filepath.Join(moduleDir, ".dotsignore")) {
+		if !strings.HasPrefix(p, "/") && strings.Contains(p, "/") {
+			p = moduleName + "/" + p
+		}
+		patterns = append(patterns, p)
+	}
+	return patterns
+}
+
+func readIgnoreFile(path string) []string {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
@@ -603,6 +663,11 @@ func loadGitignorePatterns(repoRoot string) []string {
 		patterns = append(patterns, line)
 	}
 	return patterns
+}
+
+// loadGitignorePatterns reads .gitignore at the repo root.
+func loadGitignorePatterns(repoRoot string) []string {
+	return readIgnoreFile(filepath.Join(repoRoot, ".gitignore"))
 }
 
 // matchGitignore matches a repo-relative path against one gitignore pattern.
@@ -723,7 +788,7 @@ func writeAdoptConfig(luaPath string, entries []adoptEntry, home string) error {
 		}
 		b.WriteString("  },\n")
 		b.WriteString("}\n")
-		return os.WriteFile(luaPath, []byte(b.String()), 0o644)
+		return atomicWriteFile(luaPath, []byte(b.String()), 0o644)
 	}
 	for _, expr := range exprs {
 		if err := appendLuaFileExpr(luaPath, expr); err != nil {
@@ -751,7 +816,7 @@ func appendLuaFileExpr(luaPath, expr string) error {
 	if filesSectionIdx < 0 {
 		filesSection := fmt.Sprintf("  files = {\n    %s,\n  },\n", expr)
 		before := strings.TrimRight(content[:lastBrace], " \t\r\n")
-		return os.WriteFile(luaPath, []byte(before+"\n"+filesSection+content[lastBrace:]), 0o644)
+		return atomicWriteFile(luaPath, []byte(before+"\n"+filesSection+content[lastBrace:]), 0o644)
 	}
 
 	afterEquals := filesSectionIdx + len("files =")
@@ -780,7 +845,7 @@ func appendLuaFileExpr(luaPath, expr string) error {
 	entryIndent := closingIndent + "  "
 
 	newContent := content[:lineStart] + entryIndent + expr + ",\n" + closingIndent + content[closeBraceIdx:]
-	return os.WriteFile(luaPath, []byte(newContent), 0o644)
+	return atomicWriteFile(luaPath, []byte(newContent), 0o644)
 }
 
 // ─── Execution ──────────────────────────────────────────────────────────────
@@ -979,7 +1044,159 @@ func appendGitignore(path string, patterns []string) error {
 		b.WriteString(p)
 		b.WriteString("\n")
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
+	return atomicWriteFile(path, []byte(b.String()), 0o644)
+}
+
+// atomicWriteFile writes to a temp file in the same directory, then renames,
+// so a crash never leaves a half-written config behind.
+func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+// ─── Safety ─────────────────────────────────────────────────────────────────
+
+// validateAdoptSource refuses paths that overlap the repository. Adopting the
+// repo itself, something inside it, or a parent of it would move managed files
+// into themselves.
+func validateAdoptSource(repoRoot, src string) error {
+	repo := filepath.Clean(repoRoot)
+	src = filepath.Clean(src)
+	if resolved, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(src); err == nil {
+		src = resolved
+	}
+	if src == repo {
+		return fmt.Errorf("refusing to adopt the repository root %s", repo)
+	}
+	if hasPathPrefix(src, repo) {
+		return fmt.Errorf("refusing to adopt %s: it is inside the repository", src)
+	}
+	if hasPathPrefix(repo, src) {
+		return fmt.Errorf("refusing to adopt %s: it contains the repository %s", src, repo)
+	}
+	return nil
+}
+
+// validateAdoptModuleDir refuses to reuse an existing, non-module directory as
+// a module: it likely holds unrelated files.
+func validateAdoptModuleDir(moduleDir string) error {
+	fi, err := os.Stat(moduleDir)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(moduleDir)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("%s exists but is not a module (no dots.lua); choose another module name", moduleDir)
+	}
+	return nil
+}
+
+// findAdoptConflicts lists entries that cannot be applied without overwriting
+// content. It is a read-only preflight.
+func findAdoptConflicts(moduleDir string, entries []adoptEntry) []string {
+	var conflicts []string
+	seenRepo := make(map[string]bool)
+	for _, e := range entries {
+		if seenRepo[e.RepoRel] {
+			conflicts = append(conflicts, fmt.Sprintf("duplicate entry for %q", e.RepoRel))
+		}
+		seenRepo[e.RepoRel] = true
+
+		target := filepath.Join(moduleDir, filepath.FromSlash(e.RepoRel))
+		switch {
+		case e.Kind == adoptKindFile:
+			if conflict := fileConflict(e.SourceAbs, target); conflict != "" {
+				conflicts = append(conflicts, conflict)
+			}
+		case e.Strategy == strategyInto:
+			for _, name := range e.Children {
+				if conflict := fileConflict(filepath.Join(e.SourceAbs, name), filepath.Join(target, name)); conflict != "" {
+					conflicts = append(conflicts, conflict)
+				}
+			}
+		default:
+			if isAdoptSymlink(e.SourceAbs, target) {
+				continue
+			}
+			if _, err := os.Lstat(target); err == nil {
+				conflicts = append(conflicts, fmt.Sprintf("repository already has directory %s and %s is not linked to it", target, e.SourceAbs))
+			}
+		}
+	}
+	return conflicts
+}
+
+// fileConflict reports a conflict when the repo target exists, differs, and
+// the live path is not already a symlink to it.
+func fileConflict(src, target string) string {
+	if isAdoptSymlink(src, target) {
+		return ""
+	}
+	if _, err := os.Lstat(target); err != nil {
+		return ""
+	}
+	same, cmpErr := sameContent(src, target)
+	if cmpErr != nil || !same {
+		return fmt.Sprintf("%s already exists in the repo with different content", target)
+	}
+	return ""
+}
+
+// acquireAdoptLock serializes adopt runs against the same repository. The lock
+// is a plain file with a timestamp; a stale lock (older than 10 minutes) is
+// reclaimed so an interrupted run cannot block forever.
+func acquireAdoptLock(repoRoot string) (func(), error) {
+	lockPath := filepath.Join(repoRoot, ".dots-adopt.lock")
+	const staleAfter = 10 * time.Minute
+
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			fmt.Fprintf(f, "pid=%d\nstarted=%s\n", os.Getpid(), time.Now().Format(time.RFC3339))
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("creating adopt lock: %w", err)
+		}
+		fi, statErr := os.Stat(lockPath)
+		if statErr != nil || time.Since(fi.ModTime()) > staleAfter {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		return nil, fmt.Errorf("another adopt is running (lock: %s); remove it if that is not true", lockPath)
+	}
+	return nil, fmt.Errorf("could not acquire adopt lock %s", lockPath)
 }
 
 // ─── Misc helpers ───────────────────────────────────────────────────────────
