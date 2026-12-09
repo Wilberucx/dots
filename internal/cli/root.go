@@ -492,7 +492,7 @@ func toConfigDepOps(src []luacfg.DepOp) []config.DepOpConfig {
 }
 
 // Version is set at build time via -ldflags.
-var Version = "0.15.0"
+var Version = "0.16.0"
 
 // IsDev is set to "1" at build time via -ldflags for experimental/dev builds.
 var IsDev = ""
